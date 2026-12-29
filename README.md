@@ -1,132 +1,147 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# LedgerPay
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Sandbox de gateway de pagamentos para demonstrar conceitos de backend: idempotência, processamento assíncrono, ledger de dupla entrada e webhooks com assinatura e retry.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+> **Estado do projeto:** a base NestJS, o Docker Compose e o schema Prisma estão preparados. As rotas de pagamentos, workers, webhooks e dashboard descritas abaixo são o escopo planejado; ainda serão implementadas. O schema ainda não foi aplicado ao banco por uma migração.
 
-## Description
+## Objetivos
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+- Criar cobranças em centavos de real e evitar cobranças duplicadas com `Idempotency-Key`.
+- Simular aprovação, recusa e timeout de um adquirente.
+- Processar autorização e captura em background.
+- Registrar a captura com dois lançamentos balanceados, sem atualizar saldo diretamente.
+- Enviar eventos assinados por HMAC, tentar novamente falhas e permitir replay de entregas na DLQ.
+- Exibir o status, a timeline e as entregas de webhook em um dashboard simples.
 
-## Project setup
+## Stack planejada
 
-```bash
-$ pnpm install
+| Parte | Tecnologia |
+| --- | --- |
+| API e workers | NestJS + TypeScript |
+| Persistência | Prisma + PostgreSQL |
+| Filas | BullMQ + Redis |
+| Dashboard | Next.js + Tailwind |
+| Ambiente local | Docker Compose |
+
+## Arquitetura planejada
+
+```mermaid
+flowchart LR
+  Client[Cliente da API] --> API[NestJS API]
+  Dashboard[Dashboard Next.js] --> API
+  API --> UseCases[Casos de uso]
+  UseCases --> Prisma[Prisma]
+  Prisma --> DB[(PostgreSQL)]
+  UseCases --> Queue[BullMQ / Redis]
+  Queue --> PaymentWorker[Worker de pagamentos]
+  PaymentWorker --> Acquirer[Adquirente fake]
+  PaymentWorker --> Ledger[Ledger de dupla entrada]
+  PaymentWorker --> Queue
+  Queue --> WebhookWorker[Worker de webhooks]
+  WebhookWorker --> Merchant[Endpoint do lojista]
+  WebhookWorker --> DB
 ```
 
-## Compile and run the project
+Controllers e workers serão pontos de entrada. Regras de negócio e transições de estado ficam no domínio; casos de uso coordenam repositórios, filas e integrações.
+
+## Fluxo de uma cobrança
+
+1. O cliente envia `POST /v1/charges` com `Idempotency-Key`.
+2. A API procura ou cria a cobrança para o lojista. A chave é única por lojista.
+3. Um job autoriza a cobrança no adquirente fake. Em caso de aprovação, outro job captura.
+4. A captura grava débito e crédito no ledger em uma transação e publica `charge.captured`. Uma recusa publica `charge.failed`.
+5. O worker envia o webhook com assinatura HMAC SHA-256. Falhas recebem retry exponencial com jitter; após cinco tentativas, a entrega vai para DLQ.
+6. A timeline reúne mudanças de status e tentativas de webhook para consulta no dashboard.
+
+### Status previstos
+
+`CREATED → AUTHORIZING → AUTHORIZED → CAPTURING → CAPTURED`
+
+Uma autorização recusada termina em `FAILED`. Reembolsos (`PARTIALLY_REFUNDED` e `REFUNDED`) ficam para uma versão futura.
+
+## API planejada
+
+Todas as rotas `/v1` exigirão `Authorization: Bearer <SANDBOX_API_KEY>`. Os endpoints abaixo descrevem o contrato-alvo e ainda não estão implementados.
+
+| Método e rota | Finalidade |
+| --- | --- |
+| `POST /v1/charges` | Criar uma cobrança; exige `Idempotency-Key`; corpo `{ "amount": 1500, "currency": "BRL", "description": "Pedido" }` |
+| `GET /v1/charges/:id` | Consultar cobrança |
+| `GET /v1/charges/:id/timeline` | Consultar eventos em ordem cronológica |
+| `POST /v1/webhooks/endpoints` | Cadastrar endpoint de webhook com corpo `{ "url": "https://example.com/webhook" }` |
+| `POST /v1/admin/acquirer/config` | Configurar sucesso, latência ou modo forçado do adquirente fake |
+| `POST /v1/admin/webhooks/deliveries/:id/replay` | Reenfileirar entrega com falha ou na DLQ |
+
+Headers enviados aos endpoints de webhook: `X-LedgerPay-Event`, `X-LedgerPay-Delivery-Id` e `X-LedgerPay-Signature`.
+
+## Schema de dados
+
+O arquivo [`prisma/schema.prisma`](prisma/schema.prisma) define:
+
+- `Merchant`: lojista dono de cobranças e endpoints.
+- `Payment`: valor em centavos, moeda, status, chave de idempotência e referência do adquirente.
+- `LedgerEntry`: débito ou crédito imutável associado a uma cobrança.
+- `WebhookEndpoint`: URL e segredo de assinatura do lojista.
+- `WebhookDelivery`: payload, status, tentativas, resposta HTTP e próximo retry.
+
+Os enums Prisma usam valores em maiúsculas. Os campos de data usam `DateTime` (mapeado pelo Prisma para `TIMESTAMP(3)` no PostgreSQL, sem fuso); a aplicação deve tratar os valores como UTC por convenção. Ainda não há migração inicial.
+
+## Rodar a base local
+
+Requisitos: Docker Desktop ou outro runtime Docker compatível e Node.js com Corepack/pnpm para comandos locais.
 
 ```bash
-# development
-$ pnpm run start
-
-# watch mode
-$ pnpm run start:dev
-
-# production mode
-$ pnpm run start:prod
+cp .env.example .env
+docker compose up --build -d
+docker compose ps
+docker compose logs -f api
 ```
 
-## Run tests
+O Compose atual inicia a API NestJS de scaffold, PostgreSQL e Redis. O serviço Next.js ainda não foi criado. Como não há migração, as tabelas do schema ainda não existem no banco.
+
+Para trabalhar com o código fora do Docker:
 
 ```bash
-# unit tests
-$ pnpm run test
-
-# e2e tests
-$ pnpm run test:e2e
-
-# test coverage
-$ pnpm run test:cov
+pnpm install
+pnpm start:dev
 ```
 
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+Comandos Prisma disponíveis:
 
 ```bash
-$ pnpm install -g @nestjs/mau
-$ mau deploy
+pnpm db:generate
+pnpm db:migrate
+pnpm db:deploy
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+`db:migrate` e `db:deploy` dependem de uma `DATABASE_URL` válida. Nenhuma migração será aplicada automaticamente pelo Compose.
 
-## Observability
+## Plano de implementação
 
-In production applications, observability is essential for understanding how your system behaves, detecting issues early, and maintaining reliable performance.
+1. Docker Compose, schema Prisma e primeira migração.
+2. `POST` e `GET` de cobranças com idempotência.
+3. Ledger na captura.
+4. Workers BullMQ para autorização e captura.
+5. Webhooks assinados, retry, DLQ e replay manual.
+6. Endpoint de timeline.
+7. Dashboard Next.js em `/payments/[id]`.
+8. Testes de idempotência, equilíbrio do ledger e retry até DLQ.
+9. Documentar decisões e preparar o freeze do MVP `v0.1.0`.
 
-[NestJS Observe](https://observe.nestjs.com) automatically instruments your NestJS application, giving you deep visibility into your system with minimal setup:
+## Decisões iniciais (ADR)
 
-- **Distributed tracing:** Follow requests across services and understand how they flow through your system.
-- **Waterfall analysis:** Visualize request execution and identify slow operations, bottlenecks, and unexpected delays.
-- **Performance analysis:** Analyze application performance in real time and quickly pinpoint areas that need optimization.
-- **Metrics:** Track key application and infrastructure metrics to understand system health and performance trends.
-- **Logging:** Centralize and correlate logs with traces and other telemetry to make debugging easier.
-- **Error tracking:** Detect errors quickly and investigate their root causes with the surrounding context.
-- **SLA monitoring:** Track service-level objectives and identify when your application is approaching or exceeding defined thresholds.
-- **Alarms and alerts:** Set up alerts for critical errors, performance degradation, SLA violations, and other anomalies so your team can react quickly.
+### ADR 1 — NestJS e TypeScript para API e workers
 
-To add it to this project, run this and approve the code it prints at [observe.nestjs.com/link](https://observe.nestjs.com/link) - signing up for free if you have no account:
+**Decisão:** usar NestJS no processo da API e dos workers para manter o ambiente de demonstração simples. Organizar módulos por capacidade de negócio, como cobranças, adquirente, ledger e webhooks.
 
-```bash
-$ npx @nestjs/observe link
-```
+### ADR 2 — Dinheiro em centavos e ledger append-only
 
-It installs `@nestjs/observe`, wires it into `AppModule` and `main.ts`, and writes the app key and secret into `.env`, which every `nest start` script (`start`, `start:dev`, `start:debug`) then loads. In production, set `OBSERVE_APP_KEY` and `OBSERVE_APP_SECRET` in the environment instead.
+**Decisão:** representar dinheiro como inteiro em centavos. A captura cria dois lançamentos de mesmo valor; saldo não é armazenado nem atualizado diretamente. Isso facilita verificar que débitos e créditos fecham por pagamento.
 
-Or do it by hand:
+### ADR 3 — Jobs idempotentes e entrega de webhook com retry
 
-```bash
-$ pnpm install @nestjs/observe
-```
+**Decisão:** usar BullMQ/Redis para autorização, captura e entrega de webhooks. Como jobs podem ser executados mais de uma vez, consumidores verificam estado e restrições únicas antes de persistir efeitos. Entregas esgotadas vão para DLQ e podem ser reenfileiradas manualmente.
 
-Then follow the [setup guide](https://docs.nestjs.com/observability/sdk) - it takes a single import and an app key.
+## Fora do escopo
 
-The free plan needs no payment details and covers 300,000 events a month. You can also browse the [live demo](https://www.observe-demo.nestjs.com/dashboard) first - the whole dashboard over a busy service's data, with nothing to install.
-
-## Resources
-
-Check out a few resources that may come in handy when working with NestJS:
-
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Auto-instrument your application with [NestJS Observe](https://observe.nestjs.com). Distributed tracing, metrics, and logging made easy. Error tracking and performance monitoring for your NestJS applications.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+Cartões reais, PIX, 3DS, KYC, roteamento de múltiplos adquirentes, multi-região, Kubernetes, Terraform, SaaS multi-tenant e ferramentas de load testing.
